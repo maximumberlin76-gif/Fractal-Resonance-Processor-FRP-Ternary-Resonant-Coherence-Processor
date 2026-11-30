@@ -1,0 +1,384 @@
+name: 171 - M32 gamma delivery formal
+on: workflow_dispatch
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Record revision and install proof tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence/sources
+          git rev-parse HEAD > evidence/commit.txt
+          test "$(cat evidence/commit.txt)" = "$GITHUB_SHA"
+          cp --parents rtl/m32/frp_m32_gamma_target_source.sv \
+            formal/m32/frp_m32_gamma_delivery_formal.sv \
+            .github/workflows/frp-171-m32-gamma-delivery-formal.yml evidence/sources/
+          python -m pip install --only-binary=:all: pyosys==0.68 verilator==5.38.0
+          python -m pip show pyosys verilator > evidence/tools.txt
+
+      - name: Prepare delivery stimulus and qualification runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > evidence/delivery_tb.sv <<'SV'
+          `timescale 1ns/1ps
+          module delivery_tb #(parameter int CELLS=8);
+            bit clk, rst_n, load_begin, load_valid, request_valid, bank_ready;
+            bit [9:0] checkpoint_index;
+            bit [31:0] load_word;
+            wire load_ready, configured, load_error, request_ready, busy, bank_valid;
+            wire [32*CELLS-1:0] gamma_targets_q16;
+            frp_m32_gamma_target_source #(.CELLS(CELLS)) dut (.*);
+            bit [15:0] covered;
+            int cycles, fd;
+            task automatic tick();
+              #1;
+              covered |= dut.gamma_delivery_check.reach;
+              $fdisplay(fd,"%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%h,%0d",
+                cycles,rst_n,load_begin,checkpoint_index,load_valid,load_word,
+                request_valid,bank_ready,load_ready,configured,load_error,
+                request_ready,busy,bank_valid,gamma_targets_q16,dut.gamma_delivery_check.reach);
+              $fflush(fd);
+              clk=1; #1; clk=0; #1; cycles++;
+            endtask
+            task automatic configure(input int idx);
+              load_begin=1; checkpoint_index=10'(idx); tick();
+              load_begin=0; request_valid=0; bank_ready=0; load_valid=1;
+              for(int i=0;i<624;i++) begin load_word=32'h9e3779b9 ^ 32'(i); tick(); end
+              load_valid=0;
+              if(!configured || !request_ready) $fatal(1,"load failed");
+            endtask
+            task automatic start(); request_valid=1; tick(); endtask
+            task automatic await_bank();
+              int watchdog;
+              while(!bank_valid) begin
+                tick(); watchdog++;
+                if(watchdog>2000) $fatal(1,"completion timeout");
+              end
+            endtask
+            task automatic finish_bank(input bit early_ready);
+              bank_ready=early_ready; await_bank();
+              if(!early_ready) repeat(3) tick();
+              bank_ready=1; tick(); bank_ready=0; request_valid=0;
+              if(bank_valid || !request_ready) $fatal(1,"ack failed");
+            endtask
+            initial begin
+              fd=$fopen("trace.csv","w");
+              if(fd==0) $fatal(1,"trace open failed");
+              $fdisplay(fd,"cycle,rst_n,begin,index,valid,word,request,ack,load_ready,configured,error,request_ready,busy,bank_valid,bank,reach");
+              tick(); rst_n=1;
+              configure(0); start(); finish_bank(0);
+              start(); finish_bank(0);
+              configure(623); start(); finish_bank(1);
+              configure(622); start(); finish_bank(0);
+              configure(624-2*CELLS); start(); finish_bank(1);
+              configure(624); start(); repeat(3) tick(); configure(0);
+              start(); tick(); configure(624);
+              start(); await_bank(); configure(0);
+              start(); repeat(3) tick(); rst_n=0; tick(); rst_n=1;
+              configure(624); start(); repeat(3) tick(); rst_n=0; tick(); rst_n=1;
+              configure(0); start(); await_bank(); rst_n=0; tick(); rst_n=1;
+              configure(0); start(); finish_bank(0);
+              if(covered!=16'hffff) $fatal(1,"missing cover: %h",covered);
+              $fclose(fd);
+              $display("DELIVERY_PASS cells=%0d covers=ffff cycles=%0d",CELLS,cycles);
+              $finish;
+            end
+          endmodule
+          SV
+          cat > evidence/qualify.py <<'PY'
+          import concurrent.futures as futures
+          import csv
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import random
+          import re
+          import resource
+          import subprocess
+          import sys
+
+          ROOT = Path.cwd()
+          OUT = ROOT / 'evidence'
+          BUILD = ROOT / 'build171'
+          TOP = 'frp_m32_gamma_target_source'
+          SRC = ROOT / f'rtl/m32/{TOP}.sv'
+          CHECKER = ROOT / 'formal/m32/frp_m32_gamma_delivery_formal.sv'
+          SIZES = (8, 16, 32, 64)
+          BANK_ASSERT = re.compile(r'cell \$assert \\gamma_delivery_check.bank_lane\[(\d+)\]\.(output_matches|pending_matches)')
+          resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+          def need(ok, message):
+              if not ok:
+                  raise RuntimeError(message)
+
+          def yosys(commands):
+              from pyosys import libyosys as y
+              design = y.Design()
+              for command in commands:
+                  y.run_pass(command, design)
+
+          if len(sys.argv) > 1:
+              mode, n = sys.argv[1], int(sys.argv[2])
+              prepared = OUT / f'n{n}/prepared.il'
+              if mode == 'prepare':
+                  yosys([
+                      f'read_slang --top {TOP} -G CELLS={n} {SRC} {CHECKER}',
+                      f'prep -flatten -top {TOP}',
+                      'select -assert-count 2 w:tempered_word w:target_word',
+                      'cutpoint w:tempered_word w:target_word',
+                      'async2sync', 'chformal -lower',
+                      f'select -assert-count {19+2*n} t:$assert',
+                      'select -assert-count 16 t:$cover',
+                      'select -assert-none t:$assume', 'chformal -cover -remove',
+                      'delete -output w:gamma_targets_q16',
+                      'opt -full', 'techmap', 'opt -full',
+                      f'write_rtlil {prepared}',
+                  ])
+                  text = prepared.read_text()
+                  need({(int(i), kind) for i, kind in BANK_ASSERT.findall(text)} ==
+                       {(i, kind) for i in range(n) for kind in ('output_matches', 'pending_matches')},
+                       'Bank assertion inventory')
+              else:
+                  need(mode == 'prove', 'Unknown proof mode')
+                  lane = int(sys.argv[3])
+                  def keep(match):
+                      return match[0] if int(match[1]) == lane else match[0].replace('cell $assert', 'cell $cover')
+                  partition = BUILD / f'n{n}-lane{lane}.il'
+                  partition.write_text(BANK_ASSERT.sub(keep, prepared.read_text()))
+                  yosys([
+                      f'read_rtlil {partition}', 'chformal -cover -remove',
+                      'opt -full', 'check -assert',
+                      'select -assert-none t:$assume',
+                      'select -assert-count 21 t:$assert',
+                      'sat -verify -tempinduct -seq 1 -maxsteps 4 '
+                      '-set-at 1 rst_n 0 -prove-asserts -timeout 90',
+                  ])
+                  partition.unlink()
+                  print(f'LANE_PASS n={n} lane={lane}', flush=True)
+              sys.exit(0)
+
+          import verilator
+          os.environ['VERILATOR_ROOT'] = str(Path(verilator.__file__).resolve().parent)
+          os.environ['CXXFLAGS'] = '-std=c++20 -DVL_TIME_CONTEXT'
+          VBIN = Path(os.environ['VERILATOR_ROOT']) / 'bin/verilator'
+          BUILD.mkdir(exist_ok=True)
+          report = dict(commit=os.environ['GITHUB_SHA'], proofs={}, simulations={}, mutations={}, errors={},
+                        scope=dict(cutpoints=['tempered_word', 'target_word'], assumptions=0,
+                                   reset='rst_n=0 at first formal step',
+                                   data_reference='CPython MT19937 checkpoint and integer Q16 rounding'))
+
+          def run(args, log, cwd=None, failure=False):
+              with log.open('w') as stream:
+                  process = subprocess.run(args, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT, timeout=240)
+              text = log.read_text(errors='replace')
+              need((process.returncode != 0) == failure, f'{log}: exit {process.returncode}\n{text[-1000:]}')
+              return text
+
+          def replay(path, n):
+              state, idx, left, count = 'U', 624, 0, 0
+              cfg = err = valid_bank = output = candidate = 0
+              words, rng = [], None
+              mask = cycles = requests = publications = 0
+              with path.open() as stream:
+                  rows = csv.reader(stream)
+                  need(next(rows)[-2:] == ['bank', 'reach'], 'Trace header')
+                  for row in rows:
+                      cycle, rst, begin, checkpoint, valid, word, req, ack, lr, c, e, rr, busy, bv = map(int, row[:14])
+                      bank, hit = int(row[14], 16), int(row[15])
+                      if not rst:
+                          state, idx, left, count = 'U', 624, 0, 0
+                          cfg = err = valid_bank = output = 0
+                          words, rng = [], None
+                      ready = bool(rst and not begin and cfg and state == 'I' and not valid_bank)
+                      active, draw = state in ('D', 'T'), state == 'D'
+                      final = count == 2*n-1
+                      accept = req and ready
+                      expected_status = (bool(rst and not begin and state == 'L'), cfg, err, ready, active, valid_bank)
+                      need(cycle == cycles and (lr, c, e, rr, busy, bv) == expected_status and bank == output,
+                           f'{path}: state or numerical bank mismatch at cycle {cycle}')
+                      flags = [accept and idx == 0, accept and idx == 624,
+                               not begin and draw and not count%2 and idx == 623,
+                               not begin and draw and count%2 and not final and idx == 623,
+                               not begin and active and left == 1 and count%2,
+                               not begin and active and left == 1 and count != 0 and not count%2,
+                               not begin and draw and final and idx == 623,
+                               not begin and draw and final and ack,
+                               not begin and bv and not ack and req, not begin and bv and ack and req,
+                               begin and active and left != 0, begin and draw and count%2, begin and bv,
+                               not begin and draw and req, not begin and active and left != 0 and req,
+                               not begin and bv and ack]
+                      expected_hit = sum(1 << i for i, flag in enumerate(flags) if rst and flag)
+                      need(hit == expected_hit, f'{path}: cover mismatch at cycle {cycle}')
+                      mask |= hit
+                      cycles += 1
+                      if not rst:
+                          continue
+                      if begin:
+                          state = 'L' if checkpoint <= 624 else 'U'
+                          idx, left, count = checkpoint, 0, 0
+                          cfg = valid_bank = output = 0
+                          err, words, rng = int(checkpoint > 624), [], None
+                          continue
+                      if valid_bank and ack:
+                          valid_bank = 0
+                      if state == 'L' and valid:
+                          words.append(word)
+                          if len(words) == 624:
+                              cfg, err = int(any(words)), int(not any(words))
+                              state = 'I' if cfg else 'U'
+                              if cfg:
+                                  rng = random.Random(0)
+                                  rng.setstate((3, tuple(words) + (idx,), None))
+                      elif state == 'I' and accept:
+                          candidate = 0
+                          for lane in range(n):
+                              raw = ((rng.getrandbits(32) >> 5) << 26) | (rng.getrandbits(32) >> 6)
+                              centered = raw - (1 << 52)
+                              value = (abs(centered) + (1 << 35)) >> 36
+                              if centered < 0:
+                                  value = -value
+                              candidate |= (value & 0xffffffff) << (32*lane)
+                          count, left = 0, 624 if idx == 624 else 0
+                          state = 'T' if left else 'D'
+                          requests += 1
+                      elif state == 'T':
+                          left -= 1
+                          if not left:
+                              idx, state = 0, 'D'
+                      elif state == 'D':
+                          idx, count = idx+1, count+1
+                          if count == 2*n:
+                              output, valid_bank, state = candidate, 1, 'I'
+                              publications += 1
+                          elif idx == 624:
+                              state, left = 'T', 624
+              need(mask == 65535 and requests == 12 and publications == 8, 'Incomplete delivery witnesses')
+              return dict(covers=16, cycles=cycles, requests=requests, publications=publications,
+                          trace_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+          def simulate(name, n, source, mutant=False):
+              folder = OUT / name
+              folder.mkdir(exist_ok=True)
+              build = BUILD / name
+              run([str(VBIN), '--binary', '--timing', '--assert', '-j', '2', '--top-module',
+                   'delivery_tb', f'-GCELLS={n}', '--Mdir', str(build), str(source), str(CHECKER),
+                   str(OUT/'delivery_tb.sv')], folder/'build.log')
+              binary = str(build/'Vdelivery_tb')
+              log = run([binary], folder/'sim.log', cwd=folder, failure=mutant)
+              if mutant:
+                  match = re.search(r'frp_m32_gamma_delivery_formal\.sv:\d+: Assertion failed[^\n]*gamma_delivery_check', log)
+                  need(match is not None, f'{name}: missing contract assertion')
+                  return match[0]
+              result = replay(folder/'trace.csv', n)
+              need(f'DELIVERY_PASS cells={n} covers=ffff cycles={result["cycles"]}' in log, 'Missing simulation footer')
+              repeat = folder/'repeat'
+              repeat.mkdir()
+              run([binary], repeat/'sim.log', cwd=repeat)
+              need(replay(repeat/'trace.csv', n) == result, 'Deterministic replay mismatch')
+              result['deterministic'] = True
+              return result
+
+          def prove(item):
+              n, lane = item
+              key = f'{n}:{lane}'
+              try:
+                  log = run([sys.executable, str(Path(__file__).resolve()), 'prove', str(n), str(lane)],
+                            OUT/f'n{n}/lane{lane:02d}.log')
+                  need('Induction step proven: SUCCESS!' in log and f'LANE_PASS n={n} lane={lane}' in log,
+                       f'{key}: incomplete induction')
+                  return key, None
+              except Exception as error:
+                  return key, str(error)
+
+          def save():
+              (OUT/'summary.json').write_text(json.dumps(report, indent=2) + '\n')
+
+          tasks = []
+          for n in SIZES:
+              (OUT/f'n{n}').mkdir(exist_ok=True)
+              try:
+                  run([sys.executable, str(Path(__file__).resolve()), 'prepare', str(n)], OUT/f'n{n}/prepare.log')
+                  tasks.extend((n, lane) for lane in range(n))
+              except Exception as error:
+                  report['errors'][f'prepare-{n}'] = str(error)
+              save()
+          with futures.ThreadPoolExecutor(max_workers=2) as pool:
+              for key, error in pool.map(prove, tasks):
+                  if error is None:
+                      report['proofs'][key] = 'PASS'
+                  else:
+                      report['errors'][key] = error
+                  print(key, 'FAIL' if error else 'PASS', flush=True)
+                  save()
+          for n in SIZES:
+              try:
+                  report['simulations'][str(n)] = simulate(f'n{n}', n, SRC)
+              except Exception as error:
+                  report['errors'][f'simulation-{n}'] = str(error)
+              save()
+          faults = {
+              'early_publish': ("lane_q == $clog2(CELLS)'(CELLS-1)", "lane_q == $clog2(CELLS)'(CELLS-2)", 2),
+              'ignore_ack': ('if (bank_valid && bank_ready) bank_valid <=', 'if (bank_valid) bank_valid <=', 1),
+              'skip_lane': ("lane_q <= lane_q + 1'b1;", "lane_q <= lane_q + $clog2(CELLS)'(2);", 1),
+              'short_twist': ("if (twist_q == 10'd623) begin", "if (twist_q == 10'd622) begin", 1),
+              'lose_high': ('fraction_high_q <= tempered_word[31:5];', "fraction_high_q <= '0;", 1),
+          }
+          original = SRC.read_text()
+          for name, (old, new, count) in faults.items():
+              try:
+                  need(original.count(old) == count, f'{name}: mutation anchor')
+                  folder = OUT/name
+                  folder.mkdir()
+                  source = folder/SRC.name
+                  source.write_text(original.replace(old, new))
+                  report['mutations'][name] = simulate(name, 8, source, True)
+              except Exception as error:
+                  report['errors'][name] = str(error)
+              save()
+          counts = (len(report['proofs']), sum(x['covers'] for x in report['simulations'].values()),
+                    sum(x['deterministic'] for x in report['simulations'].values()), len(report['mutations']))
+          line = 'Induction %d/120 | Covers replayed %d/64 | Determinism %d/4 | Mutations %d/5' % counts
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as stream:
+              print(line, file=stream)
+              print('Cutpoints: tempered_word, target_word; zero assumptions; initial reset.', file=stream)
+          print(line, flush=True)
+          need(counts == (120, 64, 4, 5) and not report['errors'], json.dumps(report['errors']))
+          PY
+
+      - name: Prove every lane and verify numerical delivery
+        shell: bash
+        run: |
+          set -euo pipefail
+          python evidence/qualify.py
+
+      - name: Hash evidence
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          cd evidence
+          find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum > SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: frp-171-m32-delivery-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          include-hidden-files: true
+          if-no-files-found: error
