@@ -90,7 +90,7 @@ jobs:
               start(); await_bank(); configure(0);
               start(); repeat(3) tick(); rst_n=0; tick(); rst_n=1;
               configure(624); start(); repeat(3) tick(); rst_n=0; tick(); rst_n=1;
-              configure(0); start(); await_bank(); rst_n=0; tick(); rst_n=1;
+              configure(0); start(); await_bank(); tick(); rst_n=0; tick(); rst_n=1;
               configure(0); start(); finish_bank(0);
               if(covered!=16'hffff) $fatal(1,"missing cover: %h",covered);
               $fclose(fd);
@@ -193,7 +193,8 @@ jobs:
               state, idx, left, count = 'U', 624, 0, 0
               cfg = err = valid_bank = output = candidate = 0
               words, rng = [], None
-              mask = cycles = requests = publications = 0
+              mask = cycles = requests = publications = observed_banks = 0
+              previous_valid = False
               with path.open() as stream:
                   rows = csv.reader(stream)
                   need(next(rows)[-2:] == ['bank', 'reach'], 'Trace header')
@@ -211,6 +212,9 @@ jobs:
                       expected_status = (bool(rst and not begin and state == 'L'), cfg, err, ready, active, valid_bank)
                       need(cycle == cycles and (lr, c, e, rr, busy, bv) == expected_status and bank == output,
                            f'{path}: state or numerical bank mismatch at cycle {cycle}')
+                      if bv and not previous_valid:
+                          observed_banks += 1
+                      previous_valid = bool(bv)
                       flags = [accept and idx == 0, accept and idx == 624,
                                not begin and draw and not count%2 and idx == 623,
                                not begin and draw and count%2 and not final and idx == 623,
@@ -268,8 +272,29 @@ jobs:
                           elif idx == 624:
                               state, left = 'T', 624
               need(mask == 65535 and requests == 12 and publications == 8, 'Incomplete delivery witnesses')
+              need(observed_banks == publications, 'Unobserved published bank')
               return dict(covers=16, cycles=cycles, requests=requests, publications=publications,
+                          observed_banks=observed_banks, checked_values=n*observed_banks,
                           trace_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+          def check_snapshot_guard(path, n):
+              with path.open() as stream:
+                  rows = list(csv.reader(stream))
+              indices = [i for i in range(1, len(rows)-1)
+                         if rows[i][13] == '1' and rows[i+1][1] == '0']
+              need(len(indices) == 1, 'Expected one bank snapshot before reset')
+              del rows[indices[0]]
+              for cycle, row in enumerate(rows[1:]):
+                  row[0] = str(cycle)
+              missing = path.with_name('omitted-reset-bank.csv')
+              with missing.open('w', newline='') as stream:
+                  csv.writer(stream).writerows(rows)
+              try:
+                  replay(missing, n)
+              except RuntimeError as error:
+                  need(str(error) == 'Unobserved published bank', f'Unexpected guard failure: {error}')
+                  return True
+              raise RuntimeError('Omitted bank snapshot was accepted')
 
           def simulate(name, n, source, mutant=False):
               folder = OUT / name
@@ -291,6 +316,7 @@ jobs:
               run([binary], repeat/'sim.log', cwd=repeat)
               need(replay(repeat/'trace.csv', n) == result, 'Deterministic replay mismatch')
               result['deterministic'] = True
+              result['reset_snapshot_guard'] = check_snapshot_guard(folder/'trace.csv', n)
               return result
 
           def prove(item):
@@ -351,13 +377,17 @@ jobs:
                   report['errors'][name] = str(error)
               save()
           counts = (len(report['proofs']), sum(x['covers'] for x in report['simulations'].values()),
-                    sum(x['deterministic'] for x in report['simulations'].values()), len(report['mutations']))
-          line = 'Induction %d/120 | Covers replayed %d/64 | Determinism %d/4 | Mutations %d/5' % counts
+                    sum(x['deterministic'] for x in report['simulations'].values()), len(report['mutations']),
+                    sum(x['observed_banks'] for x in report['simulations'].values()),
+                    sum(x['checked_values'] for x in report['simulations'].values()),
+                    sum(x['reset_snapshot_guard'] for x in report['simulations'].values()))
+          line = ('Induction %d/120 | Covers replayed %d/64 | Determinism %d/4 | Mutations %d/5 | '
+                  'Observed banks %d/32 | Numerical values %d/960 | Snapshot guards %d/4') % counts
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as stream:
               print(line, file=stream)
               print('Cutpoints: tempered_word, target_word; zero assumptions; initial reset.', file=stream)
           print(line, flush=True)
-          need(counts == (120, 64, 4, 5) and not report['errors'], json.dumps(report['errors']))
+          need(counts == (120, 64, 4, 5, 32, 960, 4) and not report['errors'], json.dumps(report['errors']))
           PY
 
       - name: Prove every lane and verify numerical delivery
