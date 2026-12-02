@@ -1,5 +1,5 @@
  // SPDX-License-Identifier: Apache-2.0
- // FRP M31 retained relative-phase interference for 8, 16, 32 and 64 cells.
+ // FRP M31 retained relative-phase interference for 8, 16, 32, 64, 128 and 256 cells.
  // Q30 shell weights: frp_prototype_v1_7_0.py, quantized_level_weights(N, 0.70).
  // Groups are packed by ascending dyadic level, then ascending cell range.
  // Level statistics use rounded means and integer RMS deviations.
@@ -61,6 +61,8 @@ module frp_m31_phase_interference #(
   logic signed [31:0] coupling_q16 [0:CELLS-1];
   localparam int DEPTH = $clog2(CELLS);
   localparam int GROUPS = CELLS - 1;
+  // Preserve the sum before averaging across up to CELLS/2 groups.
+  localparam int DISPERSION_SUM_BITS = 64 + DEPTH;
   localparam int PAIRS = CELLS / 2;
   localparam int CLUSTERS = CELLS / 4;
   localparam logic [31:0] RESET_PHASE_STEP = 32'(64'h100000000 / CELLS);
@@ -125,6 +127,25 @@ module frp_m31_phase_interference #(
             else if (differing < 32) phase_weight_q30 = 32'sd7091397;
             else phase_weight_q30 = 32'sd3120865;
           end
+          128: begin
+            if (differing < 2) phase_weight_q30 = 32'sd323075264;
+            else if (differing < 4) phase_weight_q30 = 32'sd99438080;
+            else if (differing < 8) phase_weight_q30 = 32'sd37433364;
+            else if (differing < 16) phase_weight_q30 = 32'sd15302830;
+            else if (differing < 32) phase_weight_q30 = 32'sd6544926;
+            else if (differing < 64) phase_weight_q30 = 32'sd2880367;
+            else phase_weight_q30 = 32'sd1292871;
+          end
+          256: begin
+            if (differing < 2) phase_weight_q30 = 32'sd301887440;
+            else if (differing < 4) phase_weight_q30 = 32'sd92916768;
+            else if (differing < 8) phase_weight_q30 = 32'sd34978422;
+            else if (differing < 16) phase_weight_q30 = 32'sd14299245;
+            else if (differing < 32) phase_weight_q30 = 32'sd6115699;
+            else if (differing < 64) phase_weight_q30 = 32'sd2691468;
+            else if (differing < 128) phase_weight_q30 = 32'sd1208082;
+            else phase_weight_q30 = 32'sd550139;
+          end
           default: phase_weight_q30 = 32'sd0;
         endcase
       end
@@ -183,8 +204,9 @@ module frp_m31_phase_interference #(
   endfunction
 
   initial begin
-    if ((CELLS != 8) && (CELLS != 16) && (CELLS != 32) && (CELLS != 64))
-      $fatal(1, "FRP M31 phase engine requires 8, 16, 32 or 64 cells");
+    if ((CELLS != 8) && (CELLS != 16) && (CELLS != 32) &&
+        (CELLS != 64) && (CELLS != 128) && (CELLS != 256))
+      $fatal(1, "FRP M31 phase engine requires 8, 16, 32, 64, 128 or 256 cells");
     $readmemh(SIN_LUT_FILE, sin_lut);
     if (sin_lut[0] !== 32'sd0)
       $fatal(1, "FRP M31 sine LUT zero-point mismatch");
@@ -317,7 +339,7 @@ module frp_m31_phase_interference #(
     logic signed [63:0] group_sum_q30;
     logic signed [63:0] mean_q30;
     logic signed [63:0] deviation_q30;
-    logic [63:0] square_sum_q60;
+    logic [DISPERSION_SUM_BITS-1:0] square_sum_q60;
     logic signed [31:0] minimum_q30;
     logic signed [31:0] maximum_q30;
     logic signed [63:0] cluster_difference_q30;
@@ -337,12 +359,13 @@ module frp_m31_phase_interference #(
           maximum_q30 = coherence_value_q30[CELLS-(CELLS >> (level-1))+group];
       end
       mean_q30 = round_div_s64(group_sum_q30, CELLS >> level);
-      square_sum_q60 = 64'd0;
+      square_sum_q60 = '0;
       for (int group = 0; group < (CELLS >> level); group++) begin
         deviation_q30 = 64'(coherence_value_q30[CELLS-(CELLS >> (level-1))+group]) - mean_q30;
-        square_sum_q60 += 64'(deviation_q30 * deviation_q30);
+        square_sum_q60 += DISPERSION_SUM_BITS'($unsigned(deviation_q30 * deviation_q30));
       end
-      level_variance_q60[level-1] = square_sum_q60 / 64'(CELLS >> level);
+      level_variance_q60[level-1] =
+        64'(square_sum_q60 / DISPERSION_SUM_BITS'(CELLS >> level));
       level_mean_coherence_q30[(level-1)*32 +: 32] = 32'(mean_q30);
       level_min_coherence_q30[(level-1)*32 +: 32] = minimum_q30;
       level_max_coherence_q30[(level-1)*32 +: 32] = maximum_q30;
