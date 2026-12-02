@@ -1,0 +1,358 @@
+# Copyright (c) 2026 Maksym Marnov (Alchimist). All rights reserved.
+name: 173 - M32 File Workload
+run-name: "173 - M32 file workload | 8/16/32/64 | ${{ github.sha }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      task_text:
+        description: "Optional complete FRP_PHASE_TASK_V1 input; leave empty for the standard suite"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: frp-173-workload-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      LC_ALL: C.UTF-8
+      TZ: UTC
+      PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+
+    steps:
+      - name: Initialize evidence
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/frp173-evidence"
+          echo "EVIDENCE=$RUNNER_TEMP/frp173-evidence" >> "$GITHUB_ENV"
+
+      - name: Check out dispatched commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install and record toolchain
+        run: |
+          set -euo pipefail
+          {
+            python -m pip install --disable-pip-version-check verilator==5.48.0 systemc==3.0.2.1
+            python -m pip check
+            verilator-cli --version
+            g++ --version
+            make --version
+          } 2>&1 | tee "$EVIDENCE/toolchain.log"
+          python -m pip freeze > "$EVIDENCE/packages.txt"
+
+      - name: Execute and independently verify file workloads
+        env:
+          TASK_TEXT: ${{ inputs.task_text }}
+        run: |
+          set -euo pipefail
+          python - <<'PYTHON' 2>&1 | tee "$EVIDENCE/qualification.log"
+          import csv,math,json,re,subprocess,os,resource,hashlib,shutil
+          from pathlib import Path
+          resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+          WEIGHTS={8:[516461574,158959695,59840215],16:[436841896,134453864,50615020,20691515],32:[385947114,118789159,44718058,18280826,7818597],64:[350050538,107740697,40558875,16580545,7091397,3120865]}
+          MASK=2**32-1
+          SINE=[int((v:=math.sin(2*math.pi*i/4096)*2**30)+(0.5 if v>=0 else -0.5)) for i in range(4096)]
+          def rnd(x,d):return (1 if x>=0 else -1)*((abs(x)+d//2)//d)
+          def sat(x):return min(2**31-1,max(-2**31,x))
+          def mul(x,y,b):return sat(rnd(x*y,2**b))
+          def delta(x):return rnd(x*(10430*2**32+1625002897),2**32)&MASK
+          def classify(x):return 1 if SINE[x>>20]>354334802 else -1 if SINE[x>>20]<-354334802 else 0
+          def read(p):
+           with p.open() as f:return list(csv.DictReader(f))
+          def bank(values,bits):return sum((v&((1<<bits)-1))<<(bits*i) for i,v in enumerate(values))
+          def states(text,n):
+           v=int(text,16);result=[]
+           for i in range(n):
+            x=(v>>(2*i))&3;assert x!=2;result.append(-1 if x==3 else x)
+           return result
+
+          def parse_task(path):
+           text=path.read_text()
+           assert text.isascii(), 'Task text must be ASCII'
+           words=text.split()
+           assert len(words)>=4 and words[0]=='FRP_PHASE_TASK_V1', 'Task format/header'
+           def decimal(token,low,high):
+            assert re.fullmatch(r'-?[0-9]{1,10}',token), f'Decimal syntax: {token}'
+            value=int(token);assert low<=value<=high, f'Decimal range: {token}'
+            return value
+           def hexadecimal(token):
+            assert re.fullmatch(r'[0-9a-fA-F]{8}',token), f'Hex word: {token}'
+            return int(token,16)
+           n=decimal(words[1],8,64);assert n in (8,16,32,64), 'Unsupported cells'
+           mode=decimal(words[2],0,2);ticks=decimal(words[3],1,4096)
+           assert len(words)==4+6*n, 'Task record count'
+           rows=[]
+           for i in range(n):
+            idx,seed,phi,freq,gamma,factor=words[4+6*i:10+6*i]
+            assert decimal(idx,0,n-1)==i, 'Cell order'
+            rows.append((i,decimal(seed,-1,1),hexadecimal(phi),decimal(freq,-2**31,2**31-1),
+                         hexadecimal(gamma),decimal(factor,0,2**30)))
+           return n,mode,ticks,rows
+
+          def audit(case):
+           n,mode,ticks,source=parse_task(case/'task.txt')
+           seeds=[];phase=[];frequency=[];gamma=[];atten=[]
+           inputs=read(case/'phase_workload_inputs.csv');results=read(case/'phase_workload_results.csv');trace=read(case/'phase_workload_trace.csv')
+           assert len(inputs)==len(results)==n
+           for i in range(n):
+            idx,seed,phi,freq,gam,factor=source[i]
+            seeds.append(seed);phase.append(phi);frequency.append(freq);gamma.append(gam);atten.append(factor)
+            assert inputs[i]==dict(cell=str(i),cells=str(n),mode=str(mode),compute_ticks=str(ticks),scheduler_position='4',initial_state=str(seed),phase_word=f'{phi:08x}',frequency_q16=str(freq),gamma_word=f'{gam:08x}',attenuation_q30=str(factor))
+           initial_phase=phase.copy();initial_freq=frequency.copy();position=4;snapshots=[]
+           for t in range(ticks):
+            field=[]
+            for i in range(n):
+             total=sum(mul(mul(WEIGHTS[n][(i^j).bit_length()-1],mul(atten[i],atten[j],30),30),SINE[((phase[j]-phase[i]-gamma[i])&MASK)>>20],30) for j in range(n) if i!=j)
+             field.append(mul(18350,sat(rnd(sat(total),16384)),16))
+            cadence=0 if mode==0 else (2 if position==7 else 1) if mode==1 else (3 if position==0 else 4)
+            push=655 if cadence==2 else 393 if cadence==3 else 197
+            for i in range(n):
+             target=65536+(3932 if seeds[i] else 0)
+             frequency[i]=sat(frequency[i]+sat(rnd((target-frequency[i])*19661,65536)))
+             phase[i]=(phase[i]+delta(mul(frequency[i],3932,16)+push+field[i]))&MASK
+            position=(position+1)%8;snapshots.append((phase.copy(),frequency.copy()))
+           goals=[classify(x) for x in phase];elapsed=int(results[0]['execution_ticks'])
+           assert 0<=elapsed<=16*n+32
+           assert [int(r['stage']) for r in trace]==[1]+[2]*ticks+[3]*2+[4]*(elapsed+1)
+           assert [int(r['enabled']) for r in trace]==[0]+[1]*ticks+[0,1]+[1]*elapsed+[0]
+           assert [int(r['phase_load']) for r in trace]==[1]+[0]*ticks+[1]*(elapsed+3)
+           assert all(int(b['cycle'])==int(a['cycle'])+1 for a,b in zip(trace,trace[1:]))
+           old=seeds.copy();pending=[0]*n;registered=seeds.copy();prior_phase=initial_phase.copy();k=routes=completed=0
+           for row in trace:
+            stage=int(row['stage'])
+            if stage==2:ep,ef=snapshots[k];k+=1
+            elif stage==1:ep,ef=initial_phase,initial_freq
+            else:ep,ef=phase,frequency
+            assert len(row['phase_bank'])==len(row['frequency_bank'])==8*n
+            assert int(row['phase_bank'],16)==bank(ep,32)
+            assert int(row['frequency_bank'],16)==bank(ef,32)
+            for name in ['state_bank','pending_bank','registered_bank']:assert len(row[name])==n//2
+            new=states(row['state_bank'],n);new_pending=states(row['pending_bank'],n)
+            assert int(row['direct'])==int(row['overflow'])==0
+            assert sum(a!=b for a,b in zip(old,new))==int(row['changes'])<=n//4
+            if stage<4:assert new==seeds
+            if int(row['enabled']):registered=[classify(x) for x in prior_phase]
+            assert states(row['registered_bank'],n)==registered
+            for i in range(n):
+             assert old[i]*new[i]!=-1
+             if new_pending[i]:assert new[i]==0
+             if pending[i]:
+              if new_pending[i]:assert new_pending[i]==pending[i]
+              else:assert new[i]==pending[i];completed+=1
+             elif new_pending[i]:assert old[i]*new_pending[i]==-1;routes+=1
+            old,pending,prior_phase=new,new_pending,ep.copy()
+           assert k==ticks and old==goals and pending==[0]*n
+           assert routes==completed==sum(a*b==-1 for a,b in zip(seeds,goals))
+           for i,row in enumerate(results):
+            assert row==dict(cell=str(i),cells=str(n),mode=str(mode),compute_ticks=str(ticks),execution_ticks=str(elapsed),initial_state=str(seeds[i]),expected_phase=f'{phase[i]:08x}',actual_phase=f'{phase[i]:08x}',expected_frequency_q16=str(frequency[i]),actual_frequency_q16=str(frequency[i]),expected_symbol=str(goals[i]),actual_symbol=str(goals[i]),pending='0')
+           return dict(cells=n,mode=mode,compute_ticks=ticks,execution_ticks=elapsed,results=n,routes=routes,completed=completed,state=goals)
+
+          def write_case(path,n,mode,ticks,rows):
+           path.mkdir(parents=True,exist_ok=True)
+           (path/'task.txt').write_text('FRP_PHASE_TASK_V1\n'+f'{n} {mode} {ticks}\n'+'\n'.join(' '.join(map(str,row)) for row in rows)+'\n')
+
+          def cases(n):
+           target=evidence/f'n{n}';target.mkdir(parents=True,exist_ok=True)
+           task=0
+           for mode in range(3):
+            for seed in (-1,0,1):
+             for profile in range(4):
+              task+=1;rows=[]
+              for c in range(n):
+               phi=[0xc0000000 if seed==1 else 0x40000000,219<<20,(c%2)<<31,((c%4)<<30)+c*1048576][profile]&MASK
+               rows.append((c,seed,f'{phi:08x}',67584+c*17,'26666666',2**29 if profile==3 else 2**30))
+              write_case(target/f'legacy{task:02d}',n,mode,1 if profile<2 else 16,rows)
+           for mode in range(3):
+            for profile in range(2):
+             rows=[]
+             for c in range(n):
+              phase=([0,1,0x7fffffff,0x80000000,0xffffffff,0x40000000,0xc0000000,0x000fffff][c%8] if profile==0 else (c*0x12345679+0x800fffff)&MASK)
+              freq=[-2**31,2**31-1,-1,0,1,65536,67584,-65536][c%8] if profile==0 else 67584+c*17
+              gamma=[0,MASK,0x7fffffff,0x80000000,644245094][c%5]
+              factor=[0,2**28,2**29,2**30][c%4]
+              rows.append((c,c%3-1,f'{phase:08x}',freq,f'{gamma:08x}',factor))
+             write_case(target/f'mixed{mode}_{profile}',n,mode,32 if profile==0 else 64,rows)
+           if n==8:
+            write_case(target/'maximum_ticks',n,2,4096,[(c,c%3-1,f'{c*0x20000000:08x}',65536,'00000000',0) for c in range(n)])
+           return sorted(p for p in target.iterdir() if p.is_dir() and (p/'task.txt').exists())
+
+          def run(command,log,seconds,expect_failure=False):
+           commands.append({'command':command,'timeout':seconds,'expected_failure':expect_failure})
+           (evidence/'commands.json').write_text(json.dumps(commands,indent=2)+'\n')
+           print('Running:',command,flush=True)
+           try:
+            with log.open('w') as stream:
+             result=subprocess.run(command,stdout=stream,stderr=subprocess.STDOUT,timeout=seconds)
+            text=log.read_text(errors='replace')
+            if expect_failure:
+             assert result.returncode!=0 and 'WORKLOAD_INPUT' in text and 'PHASE_WORKLOAD_PASS' not in text
+            else:assert result.returncode==0, f'Exit {result.returncode}'
+           except Exception:
+            print(log.read_text(errors='replace')[-16000:]);raise
+           return result.returncode
+
+          def collect(log,report):
+           text=log.read_text()
+           assert not re.search(r'%Error|Assertion failed|Aborting',text)
+           assert re.search(r'Verilog \$finish$',text,re.M)
+           lines=[line for line in text.splitlines() if line.startswith('PHASE_WORKLOAD_PASS ')]
+           assert len(lines)==1
+           pairs=[word.split('=') for word in lines[0].split()[1:]];row=dict(pairs)
+           assert len(row)==len(pairs)
+           assert set(row)==set('cells mode compute_ticks execution_ticks results checks routes completed state'.split())
+           for key in ('cells','mode','compute_ticks','execution_ticks','results','routes','completed'):
+            assert int(row[key])==report[key], key
+           assert int(row['state'],16)==bank(report['state'],2)
+           assert int(row['checks'])>0
+           return row
+
+          def qualify(binary,case):
+           repeat=case/'repeat';repeat.mkdir()
+           for output in (case,repeat):
+            run([str(binary),f'+TASK_FILE={case}/task.txt',f'+OUT={output}'],output/'run.log',1200)
+           for name in ('inputs','trace','results'):
+            assert (case/f'phase_workload_{name}.csv').read_bytes()==(repeat/f'phase_workload_{name}.csv').read_bytes()
+           report=audit(case);first=collect(case/'run.log',report)
+           assert first==collect(repeat/'run.log',report)
+           report.update(case=case.name,checks=int(first['checks']),replay_equal=True)
+           (case/'qualification.json').write_text(json.dumps(report,indent=2)+'\n')
+           print('PASS',report['cells'],case.name,report['routes'],flush=True)
+           return report
+
+          def reject_inputs(binary):
+           original=(evidence/'n8/legacy01/task.txt').read_text().split()
+           tests=[('format',0,'INVALID'),('cell_count',1,'16'),('negative_mode',2,'-1'),
+                  ('reserved_mode',2,'3'),('fractional_mode',2,'1.0'),('zero_ticks',3,'0'),
+                  ('excessive_ticks',3,'4097'),('duplicate_cell',10,'0'),('invalid_state',5,'2'),
+                  ('nan_state',5,'NaN'),('short_phase',6,'0000000'),('wide_phase',6,'000000000'),
+                  ('invalid_phase',6,'gggggggg'),('frequency_underflow',7,'-2147483649'),
+                  ('frequency_overflow',7,'2147483648'),('nan_frequency',7,'NaN'),
+                  ('long_decimal',7,'123456789012'),('invalid_gamma',8,'0x123456'),
+                  ('negative_attenuation',9,'-1'),('excessive_attenuation',9,'1073741825')]
+           tests += [(name,None,None) for name in ('trailing_token','truncated_input','early_eof','missing_file','missing_argument')]
+           results=[]
+           for name,index,value in tests:
+            folder=evidence/'negative'/name;folder.mkdir(parents=True)
+            words=original.copy()
+            if index is not None:words[index]=value
+            if name=='trailing_token':words.append('EXTRA')
+            if name=='truncated_input':words.pop()
+            if name=='early_eof':words=words[:3]
+            task=folder/'task.txt';task.write_text(' '.join(words)+'\n')
+            command=[str(binary),f'+OUT={folder}']
+            if name!='missing_argument':command.append(f'+TASK_FILE={folder/"absent.txt" if name=="missing_file" else task}')
+            code=run(command,folder/'run.log',60,expect_failure=True)
+            assert not list(folder.glob('*.csv')), name
+            results.append({'case':name,'rejected':True,'exit_code':code})
+           assert len(results)==25
+           (evidence/'input_rejections.json').write_text(json.dumps(results,indent=2)+'\n')
+           return results
+
+          if __name__=='__main__':
+           assert __debug__, 'Python assertions must be enabled'
+           assert os.environ['GITHUB_EVENT_NAME']=='workflow_dispatch'
+           assert subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()==os.environ['GITHUB_SHA']
+           assert not subprocess.check_output(['git','status','--porcelain'],text=True).strip()
+           evidence=Path(os.environ['EVIDENCE']).resolve();commands=[]
+           top='frp_m32_phase_workload_tb';bench=Path(f'rtl/m32/{top}.sv')
+           assert hashlib.sha256(bench.read_bytes()).hexdigest()=='6db25d068621921c7c2e6c5c427e15d4b4b0eef716ed5e131d7c618546b8df84'
+           workflow=Path('.github/workflows/frp-173-m32-phase-workload.yml')
+           sources=sorted(p for p in Path('rtl').rglob('*') if p.is_file())+[workflow]
+           hashes={p.as_posix():hashlib.sha256(p.read_bytes()).hexdigest() for p in sources}
+           (evidence/'sources.sha256').write_text(''.join(f'{v}  {k}\n' for k,v in hashes.items()))
+           (evidence/'commit.txt').write_text(os.environ['GITHUB_SHA']+'\n')
+           shutil.copy2(bench,evidence/bench.name);shutil.copy2(workflow,evidence/workflow.name)
+           custom_text=os.environ.get('TASK_TEXT','');custom_n=None
+           if custom_text.strip():
+            custom_path=evidence/'custom_input.txt';custom_path.write_text(custom_text)
+            custom_n=parse_task(custom_path)[0]
+           reports=[];binaries={}
+           for n in (8,16,32,64):
+            workloads=cases(n)
+            assert len(workloads)==(43 if n==8 else 42)
+            if n==custom_n:
+             custom=evidence/f'n{n}/custom';custom.mkdir()
+             shutil.copy2(custom_path,custom/'task.txt');workloads.append(custom)
+            build=Path(os.environ['RUNNER_TEMP'])/f'frp173-build-{n}';build.mkdir()
+            folder=evidence/f'n{n}'
+            run(['verilator-cli','--binary','--output-groups','0','--timing','--assert','-Wno-fatal',
+                 '-j','2','-CFLAGS','-std=c++20','-MAKEFLAGS','OPT_FAST=-O0',
+                 '-MAKEFLAGS','VK_PCH_I_FAST=','-MAKEFLAGS','VK_PCH_I_SLOW=',
+                 '--top-module',top,f'-GCELLS={n}','--Mdir',str(build),
+                 '-Irtl/m31','-Irtl/m32',str(bench)],folder/'build.log',1800)
+            assert not re.search(r'%Warning-(PINMISSING|IMPLICIT|MULTIDRIVEN)\b',
+                                 (folder/'build.log').read_text(errors='replace'))
+            binary=build/f'V{top}';binaries[n]=binary
+            (folder/'executable.sha256').write_text(hashlib.sha256(binary.read_bytes()).hexdigest()+'\n')
+            size_reports=[qualify(binary,case) for case in workloads]
+            (folder/'qualification.json').write_text(json.dumps(size_reports,indent=2)+'\n')
+            reports.extend(size_reports)
+           negative=reject_inputs(binaries[8])
+           for path,digest in hashes.items():assert hashlib.sha256(Path(path).read_bytes()).hexdigest()==digest
+           baseline=[r for r in reports if r['case']!='custom']
+           assert len(baseline)==169 and sum(r['results'] for r in baseline)==5048
+           custom=[r for r in reports if r['case']=='custom']
+           assert len(custom)==int(custom_n is not None)
+           report={'commit':os.environ['GITHUB_SHA'],'baseline_tasks':169,'baseline_results':5048,
+                   'tasks':len(reports),'results':sum(r['results'] for r in reports),
+                   'routes':sum(r['routes'] for r in reports),'completed':sum(r['completed'] for r in reports),
+                   'replays':2,'input_rejections':negative,'cases':reports}
+           assert report['routes']==report['completed']
+           (evidence/'qualification.json').write_text(json.dumps(report,indent=2)+'\n')
+           summary=['# FRP 173: file workload — PASS','',
+                    '| Cells | Tasks | Results | Routes completed | Identical replay |',
+                    '| --- | --- | --- | --- | --- |']
+           for n in (8,16,32,64):
+            selected=[r for r in reports if r['cells']==n]
+            summary.append(f"| {n} | {len(selected)} | {sum(r['results'] for r in selected)} | {sum(r['completed'] for r in selected)} | PASS |")
+           summary+=['','Baseline: 169 tasks, 5048 cell results; 25 malformed inputs rejected.',
+                     'Modes: FREE, 7:1, 1:7; original inputs, traces and results included.','']
+           if custom:summary+=['Custom task output (ascending cell index):','',str(custom[0]['state']),'']
+           (evidence/'summary.md').write_text('\n'.join(summary))
+           with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as stream:stream.write('\n'.join(summary))
+          PYTHON
+
+      - name: Hash evidence
+        if: always()
+        run: |
+          set -euo pipefail
+          python - <<'PYTHON'
+          import hashlib, os
+          from pathlib import Path
+          root=Path(os.environ['EVIDENCE'])
+          files=sorted(p for p in root.rglob('*') if p.is_file() and p.name!='SHA256SUMS')
+          (root/'SHA256SUMS').write_text(''.join(
+              f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(root)}\n' for p in files))
+          PYTHON
+          (cd "$EVIDENCE" && sha256sum --check --strict SHA256SUMS)
+
+      - name: Upload consolidated evidence
+        if: always()
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: frp-173-file-workload-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/frp173-evidence/
+          if-no-files-found: error
+          retention-days: 30
