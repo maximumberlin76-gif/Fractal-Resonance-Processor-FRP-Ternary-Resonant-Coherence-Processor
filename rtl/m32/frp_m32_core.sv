@@ -1,5 +1,6 @@
  // SPDX-License-Identifier: Apache-2.0
  // FRP M32 integrated registered-target composition over the M31 RTL contour.
+ // Supported cell counts: 8, 16, 32, 64, 128 and 256.
 
 `ifndef FRP_M32_CORE_SV
 `define FRP_M32_CORE_SV
@@ -194,8 +195,9 @@ module frp_m32_core #(
   import frp_m31_fixed_point_pkg::*;
 
   initial begin
-    if ((CELLS != 8) && (CELLS != 16) && (CELLS != 32) && (CELLS != 64))
-      $fatal(1, "FRP M32 core requires 8, 16, 32 or 64 cells");
+    if ((CELLS != 8) && (CELLS != 16) && (CELLS != 32) &&
+        (CELLS != 64) && (CELLS != 128) && (CELLS != 256))
+      $fatal(1, "FRP M32 core requires 8, 16, 32, 64, 128 or 256 cells");
   end
 
   // The local thermal field uses the frequency selected for this edge.
