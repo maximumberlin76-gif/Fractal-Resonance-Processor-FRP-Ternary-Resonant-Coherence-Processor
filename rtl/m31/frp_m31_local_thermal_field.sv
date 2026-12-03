@@ -1,5 +1,5 @@
  // Copyright (c) 2026 Maksym Marnov (Alchimist). All rights reserved.
- // Local thermal state, power, dissipation and diffusion for 8, 16, 32 and 64 cells.
+ // Local thermal state, power, dissipation and diffusion for 8, 16, 32, 64, 128 and 256 cells.
  // Source: frp_prototype_v1_7_0.py, QuantizedReferenceShadowProcessor,
  // thermal_weighted_sum_q16 and update_local_thermal_field, default parameters.
  // Heat and power use signed Q16.16; weights use signed Q2.30.
@@ -62,8 +62,9 @@ module frp_m31_local_thermal_field #(
   logic signed [31:0] mean_heat_d;
 
   initial begin
-    if ((CELLS != 8) && (CELLS != 16) && (CELLS != 32) && (CELLS != 64))
-      $fatal(1, "FRP M31 local thermal field requires 8, 16, 32 or 64 cells");
+    if ((CELLS != 8) && (CELLS != 16) && (CELLS != 32) &&
+        (CELLS != 64) && (CELLS != 128) && (CELLS != 256))
+      $fatal(1, "FRP M31 local thermal field requires 8, 16, 32, 64, 128 or 256 cells");
   end
 
   // quantized_level_weights(CELLS, 1.20); each row sums to 2**30.
@@ -102,6 +103,25 @@ module frp_m31_local_thermal_field #(
             else if (differing < 16) thermal_weight_q30 = 32'sd11807096;
             else if (differing < 32) thermal_weight_q30 = 32'sd4516698;
             else thermal_weight_q30 = 32'sd1814569;
+          end
+          128: begin
+            if (differing < 2) thermal_weight_q30 = 32'sd477102160;
+            else if (differing < 4) thermal_weight_q30 = 32'sd103835390;
+            else if (differing < 8) thermal_weight_q30 = 32'sd31915811;
+            else if (differing < 16) thermal_weight_q30 = 32'sd11299245;
+            else if (differing < 32) thermal_weight_q30 = 32'sd4322424;
+            else if (differing < 64) thermal_weight_q30 = 32'sd1736520;
+            else thermal_weight_q30 = 32'sd721629;
+          end
+          256: begin
+            if (differing < 2) thermal_weight_q30 = 32'sd460237152;
+            else if (differing < 4) thermal_weight_q30 = 32'sd100164940;
+            else if (differing < 8) thermal_weight_q30 = 32'sd30787628;
+            else if (differing < 16) thermal_weight_q30 = 32'sd10899831;
+            else if (differing < 32) thermal_weight_q30 = 32'sd4169632;
+            else if (differing < 64) thermal_weight_q30 = 32'sd1675137;
+            else if (differing < 128) thermal_weight_q30 = 32'sd696120;
+            else thermal_weight_q30 = 32'sd296527;
           end
           default: thermal_weight_q30 = 32'sd0;
         endcase
