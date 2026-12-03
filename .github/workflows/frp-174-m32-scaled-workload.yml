@@ -206,7 +206,6 @@ jobs:
             with log.open('w') as stream:
              result=subprocess.run(command,stdout=stream,stderr=subprocess.STDOUT,timeout=seconds)
             text=log.read_text(errors='replace')
-)
             if expect_failure:
              assert result.returncode!=0 and 'WORKLOAD_INPUT' in text and 'PHASE_WORKLOAD_PASS' not in text
             else:assert result.returncode==0, f'Exit {result.returncode}'
