@@ -10,6 +10,7 @@
 // State encoding: 00 = active zero, 01 = +1, 11 = -1; 10 is reserved.
 // EXP_NEG_Q30 is the reference 4096-word table on Q16 [0, 524288].
 // ROM_D4 and ROM_SEEDS reconstruct its exact integers at elaboration.
+// Supported cell counts: 8, 16, 32, 64, 128 and 256.
 
 `ifndef FRP_M31_GLOBAL_STABILITY_SV
 `define FRP_M31_GLOBAL_STABILITY_SV
@@ -204,8 +205,9 @@ module frp_m31_global_stability #(
   logic [31:0] exp_rom [0:4095];
 
   initial begin
-    if ((CELLS != 8) && (CELLS != 16) && (CELLS != 32) && (CELLS != 64))
-      $fatal(1, "FRP global stability requires 8, 16, 32 or 64 cells");
+    if ((CELLS != 8) && (CELLS != 16) && (CELLS != 32) &&
+        (CELLS != 64) && (CELLS != 128) && (CELLS != 256))
+      $fatal(1, "FRP global stability requires 8, 16, 32, 64, 128 or 256 cells");
   end
 
   for (genvar page = 0; page < 4; page = page + 1) begin : g_rom_page
