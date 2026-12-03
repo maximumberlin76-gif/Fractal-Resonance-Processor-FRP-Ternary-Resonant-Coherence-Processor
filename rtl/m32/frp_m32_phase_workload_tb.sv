@@ -11,6 +11,8 @@
 // Phase and gamma words map one unsigned 32-bit cycle to one turn.
 // Local gamma/thermal sources are disabled; file values drive those inputs.
 // The computed phase/frequency snapshot is held during target execution.
+// At 128/256 cells, seeding stops at verified state/capture readiness and
+// scheduler position 4; the original enabled-tick bound remains enforced.
 // Trace stages: 1=load, 2=compute, 3=capture, 4=execute.
 `timescale 1ns/1ps
 `include "frp_m32_core.sv"
@@ -164,10 +166,30 @@ module frp_m32_phase_workload_tb #(parameter int CELLS=8);
         0:return 350050538; 1:return 107740697; 2:return 40558875;
         3:return 16580545; 4:return 7091397; default:return 3120865;
       endcase
-      default: case(level)
+      32: case(level)
         0:return 385947114; 1:return 118789159; 2:return 44718058;
         3:return 18280826; default:return 7818597;
       endcase
+      128: case(level)
+        0:return 323075264;
+        1:return 99438080;
+        2:return 37433364;
+        3:return 15302830;
+        4:return 6544926;
+        5:return 2880367;
+        default:return 1292871;
+      endcase
+      256: case(level)
+        0:return 301887440;
+        1:return 92916768;
+        2:return 34978422;
+        3:return 14299245;
+        4:return 6115699;
+        5:return 2691468;
+        6:return 1208082;
+        default:return 550139;
+      endcase
+      default:return 0;
     endcase
   endfunction
 
@@ -319,7 +341,17 @@ module frp_m32_phase_workload_tb #(parameter int CELLS=8);
     return 1;
   endfunction
 
+  function automatic bit initial_ready;
+    if(registered_target_valid_q!==1'b1 || pending_route_out!=='0) return 0;
+    for(int c=0;c<CELLS;c++) begin
+      if(state_out[2*c+:2]!==enc(initial_state[c])) return 0;
+      if(registered_target_q[2*c+:2]!==enc(initial_state[c])) return 0;
+    end
+    return 1;
+  endfunction
+
   task automatic seed;
+    int seed_ticks;
     stage=0; auto_target_enable=0; tick_enable=0; phase_load_valid=0;
     scheduler_mode=FRP_MODE_FREE; rst_n=0;
     #1; clk=1; #1; clk=0; #1; rst_n=1; mode_ref=0; position_ref=0;
@@ -328,7 +360,19 @@ module frp_m32_phase_workload_tb #(parameter int CELLS=8);
       frequency[c]=65536;
     end
     load_reference(); auto_target_enable=1;
-    repeat(2*CELLS+4) step(1);
+    seed_ticks=0;
+    if(CELLS<=64) begin
+      repeat(2*CELLS+4) begin step(1); seed_ticks++; end
+    end else begin
+      while(seed_ticks<2*CELLS+4) begin
+        step(1); seed_ticks++;
+        if(initial_ready() && position_ref==4) break;
+      end
+    end
+    require(initial_ready(),"initial state and capture ready");
+    require(position_ref==4,"initial scheduler position");
+    $display("PHASE_WORKLOAD_SEED cells=%0d ticks=%0d scheduler_position=%0d",
+      CELLS,seed_ticks,position_ref);
     for(int c=0;c<CELLS;c++) require(state_out[2*c+:2]===enc(initial_state[c]),"initial retained state");
     require(pending_route_out=='0,"initial pending empty");
     auto_target_enable=0; scheduler_mode=frp_m31_scheduler_mode_e'(task_mode); step(0);
@@ -338,13 +382,13 @@ module frp_m32_phase_workload_tb #(parameter int CELLS=8);
     real scaled;
     int elapsed, expected_routes;
     string extra;
-    if(!(CELLS inside {8,16,32,64})) $fatal(1,"Supported CELLS: 8,16,32,64");
+    if(!(CELLS inside {8,16,32,64,128,256})) $fatal(1,"Supported CELLS: 8,16,32,64,128,256");
     if(!$value$plusargs("TASK_FILE=%s",task_file)) $fatal(1,"WORKLOAD_INPUT TASK_FILE required");
     if(!$value$plusargs("OUT=%s",outdir)) outdir=".";
     source_fd=$fopen(task_file,"r");
     if(source_fd==0) $fatal(1,"WORKLOAD_INPUT file open failed");
     if(token()!="FRP_PHASE_TASK_V1") $fatal(1,"WORKLOAD_INPUT format version");
-    if(decimal_value(8,64)!=CELLS) $fatal(1,"WORKLOAD_INPUT cell count mismatch");
+    if(decimal_value(8,256)!=CELLS) $fatal(1,"WORKLOAD_INPUT cell count mismatch");
     task_mode=int'(decimal_value(0,2)); compute_ticks=int'(decimal_value(1,4096));
     for(int c=0;c<CELLS;c++) begin
       if(decimal_value(0,CELLS-1)!=c) $fatal(1,"WORKLOAD_INPUT cell order");
